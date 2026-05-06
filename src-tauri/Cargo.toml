@@ -1,0 +1,30 @@
+[package]
+name = "my-note-taker"
+version = "0.1.0"
+description = "Linux-first desktop meeting notes app"
+authors = ["you"]
+edition = "2021"
+
+[lib]
+name = "my_note_taker_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dotenvy = "0.15"
+chrono = { version = "0.4", features = ["serde"] }
+cpal = "0.15"
+hound = "3.5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+futures = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["time"] }
+uuid = { version = "1", features = ["v4"] }
