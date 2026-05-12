@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     error::Error,
     fmt,
     sync::{Arc, Mutex},
@@ -10,6 +11,7 @@ use serde::Serialize;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
+    pub active_transcriptions: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -72,7 +74,18 @@ pub struct MeetingDetail {
     pub audio_path: Option<String>,
     pub duration_seconds: Option<i64>,
     pub transcript: Option<String>,
+    pub transcript_segments: Vec<TranscriptSegmentDetail>,
     pub notes: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSegmentDetail {
+    pub index: i64,
+    pub start_seconds: f64,
+    pub duration_seconds: Option<f64>,
+    pub speaker: Option<String>,
+    pub text: String,
 }
 
 pub(super) fn row_status(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<MeetingStatus> {

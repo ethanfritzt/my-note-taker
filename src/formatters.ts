@@ -2,7 +2,7 @@ import type { MeetingDetail } from './tauriApi';
 
 export type TranscriptMessage = {
   timestamp: string;
-  speaker: string;
+  speaker: string | null;
   text: string;
 };
 

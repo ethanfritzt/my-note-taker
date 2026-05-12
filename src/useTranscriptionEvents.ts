@@ -1,31 +1,37 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { TRANSCRIPTION_COMPLETE_EVENT, TRANSCRIPTION_STARTED_EVENT } from './events';
 import type { TranscriptionCompleteEvent, TranscriptionStartedEvent } from './tauriApi';
 
 type UseTranscriptionEventsOptions = {
   selectedMeetingIdRef: RefObject<string | null>;
-  loadMeeting: (meetingId: string, options?: { preserveDirtyNotes?: boolean }) => void;
+  loadMeeting: (meetingId: string, options?: { activateView?: boolean; preserveDirtyNotes?: boolean }) => void;
   loadMeetings: (nextSelectedId?: string) => void;
   setError: (error: string | null) => void;
-  setIsTranscribing: (isTranscribing: boolean) => void;
+  setTranscribingMeetingIds: Dispatch<SetStateAction<string[]>>;
 };
+
+function addTranscribingMeetingId(meetingIds: string[], meetingId: string) {
+  return meetingIds.includes(meetingId) ? meetingIds : [...meetingIds, meetingId];
+}
+
+function removeTranscribingMeetingId(meetingIds: string[], meetingId: string) {
+  return meetingIds.filter((id) => id !== meetingId);
+}
 
 export function useTranscriptionEvents({
   selectedMeetingIdRef,
   loadMeeting,
   loadMeetings,
   setError,
-  setIsTranscribing,
+  setTranscribingMeetingIds,
 }: UseTranscriptionEventsOptions) {
   useEffect(() => {
     let isMounted = true;
     let unlisten: (() => void) | null = null;
 
     void listen<TranscriptionStartedEvent>(TRANSCRIPTION_STARTED_EVENT, (event) => {
-      if (selectedMeetingIdRef.current === event.payload.meetingId) {
-        setIsTranscribing(true);
-      }
+      setTranscribingMeetingIds((meetingIds) => addTranscribingMeetingId(meetingIds, event.payload.meetingId));
     }).then((cleanup) => {
       if (isMounted) {
         unlisten = cleanup;
@@ -52,11 +58,11 @@ export function useTranscriptionEvents({
       }
 
       if (selectedMeetingIdRef.current === meetingId) {
-        loadMeeting(meetingId, { preserveDirtyNotes: true });
+        loadMeeting(meetingId, { activateView: false, preserveDirtyNotes: true });
       }
-      loadMeetings(selectedMeetingIdRef.current ?? undefined);
+      loadMeetings();
 
-      setIsTranscribing(false);
+      setTranscribingMeetingIds((meetingIds) => removeTranscribingMeetingId(meetingIds, meetingId));
     }).then((cleanup) => {
       if (isMounted) {
         unlisten = cleanup;

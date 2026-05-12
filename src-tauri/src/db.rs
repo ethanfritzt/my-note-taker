@@ -5,7 +5,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
-pub use models::{AppState, MeetingDetail, MeetingStatus, MeetingSummary};
+pub use models::{AppState, MeetingDetail, MeetingStatus, MeetingSummary, TranscriptSegmentDetail};
 pub use schema::initialize;
 
 use models::row_status;
@@ -51,7 +51,7 @@ pub fn create_meeting(connection: &Connection, title: &str) -> Result<MeetingDet
 }
 
 pub fn get_meeting(connection: &Connection, meeting_id: &str) -> Result<MeetingDetail, String> {
-    connection
+    let mut meeting = connection
         .query_row(
             "SELECT
                 m.id,
@@ -80,17 +80,36 @@ pub fn get_meeting(connection: &Connection, meeting_id: &str) -> Result<MeetingD
                     audio_path: row.get(6)?,
                     duration_seconds: row.get(7)?,
                     transcript: row.get(8)?,
+                    transcript_segments: Vec::new(),
                     notes: row.get(9)?,
                 })
             },
         )
-        .map_err(|error| format!("Could not load meeting: {error}"))
+        .map_err(|error| format!("Could not load meeting: {error}"))?;
+
+    meeting.transcript_segments = list_transcript_segments(connection, meeting_id)?;
+
+    Ok(meeting)
 }
 
 pub fn delete_meeting(connection: &Connection, meeting_id: &str) -> Result<(), String> {
     let transaction = connection
         .unchecked_transaction()
         .map_err(|error| format!("Could not start delete transaction: {error}"))?;
+
+    transaction
+        .execute(
+            "DELETE FROM transcript_words WHERE meeting_id = ?1",
+            params![meeting_id],
+        )
+        .map_err(|error| format!("Could not delete meeting transcript words: {error}"))?;
+
+    transaction
+        .execute(
+            "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+            params![meeting_id],
+        )
+        .map_err(|error| format!("Could not delete meeting transcript segments: {error}"))?;
 
     transaction
         .execute(
@@ -231,6 +250,20 @@ pub fn mark_recording_started(
 
     transaction
         .execute(
+            "DELETE FROM transcript_words WHERE meeting_id = ?1",
+            params![meeting_id],
+        )
+        .map_err(|error| format!("Could not clear meeting transcript words: {error}"))?;
+
+    transaction
+        .execute(
+            "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+            params![meeting_id],
+        )
+        .map_err(|error| format!("Could not clear meeting transcript segments: {error}"))?;
+
+    transaction
+        .execute(
             "DELETE FROM transcripts WHERE meeting_id = ?1",
             params![meeting_id],
         )
@@ -315,6 +348,20 @@ pub fn save_transcript(
 
     transaction
         .execute(
+            "DELETE FROM transcript_words WHERE meeting_id = ?1",
+            params![meeting_id],
+        )
+        .map_err(|error| format!("Could not clear transcript words: {error}"))?;
+
+    transaction
+        .execute(
+            "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+            params![meeting_id],
+        )
+        .map_err(|error| format!("Could not clear transcript segments: {error}"))?;
+
+    transaction
+        .execute(
             "INSERT INTO transcripts (id, meeting_id, text, provider, model, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(meeting_id) DO UPDATE SET
@@ -349,6 +396,169 @@ pub fn save_transcript(
         .map_err(|error| format!("Could not commit transcript transaction: {error}"))?;
 
     get_meeting(connection, meeting_id)
+}
+
+pub struct FinalTranscriptSegment<'a> {
+    pub segment_index: i64,
+    pub audio_path: &'a str,
+    pub text: &'a str,
+    pub speaker: Option<&'a str>,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub offset_seconds: f64,
+    pub duration_seconds: f64,
+}
+
+pub struct FinalTranscriptWord<'a> {
+    pub segment_index: Option<i64>,
+    pub word_index: i64,
+    pub word: &'a str,
+    pub speaker: Option<&'a str>,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub score: Option<f64>,
+}
+
+pub fn save_transcript_with_segments(
+    connection: &Connection,
+    meeting_id: &str,
+    text: &str,
+    provider: &str,
+    model: &str,
+    segments: &[FinalTranscriptSegment<'_>],
+    words: &[FinalTranscriptWord<'_>],
+) -> Result<MeetingDetail, String> {
+    let now = Utc::now().to_rfc3339();
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| format!("Could not start structured transcript transaction: {error}"))?;
+
+    transaction
+        .execute(
+            "DELETE FROM transcript_segments WHERE meeting_id = ?1",
+            params![meeting_id],
+        )
+        .map_err(|error| format!("Could not clear transcript segments: {error}"))?;
+
+    transaction
+        .execute(
+            "DELETE FROM transcript_words WHERE meeting_id = ?1",
+            params![meeting_id],
+        )
+        .map_err(|error| format!("Could not clear transcript words: {error}"))?;
+
+    for segment in segments {
+        transaction
+            .execute(
+                "INSERT INTO transcript_segments (
+                    id, meeting_id, segment_index, audio_path, text, speaker, provider, model,
+                    offset_seconds, duration_seconds, status, error, created_at, completed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'complete', NULL, ?11, ?11)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    meeting_id,
+                    segment.segment_index,
+                    segment.audio_path,
+                    segment.text,
+                    segment.speaker,
+                    segment.provider,
+                    segment.model,
+                    segment.offset_seconds,
+                    segment.duration_seconds,
+                    now
+                ],
+            )
+            .map_err(|error| format!("Could not save structured transcript segment: {error}"))?;
+    }
+
+    for word in words {
+        transaction
+            .execute(
+                "INSERT INTO transcript_words (
+                    id, meeting_id, segment_index, word_index, word, speaker,
+                    start_seconds, end_seconds, score, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    meeting_id,
+                    word.segment_index,
+                    word.word_index,
+                    word.word,
+                    word.speaker,
+                    word.start_seconds,
+                    word.end_seconds,
+                    word.score,
+                    now
+                ],
+            )
+            .map_err(|error| format!("Could not save structured transcript word: {error}"))?;
+    }
+
+    transaction
+        .execute(
+            "INSERT INTO transcripts (id, meeting_id, text, provider, model, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(meeting_id) DO UPDATE SET
+                text = excluded.text,
+                provider = excluded.provider,
+                model = excluded.model,
+                created_at = excluded.created_at",
+            params![
+                Uuid::new_v4().to_string(),
+                meeting_id,
+                text,
+                provider,
+                model,
+                now
+            ],
+        )
+        .map_err(|error| format!("Could not save structured transcript: {error}"))?;
+
+    let updated_count = transaction
+        .execute(
+            "UPDATE meetings SET status = 'transcribed' WHERE id = ?1",
+            params![meeting_id],
+        )
+        .map_err(|error| format!("Could not mark meeting as transcribed: {error}"))?;
+
+    if updated_count == 0 {
+        return Err("Meeting was not found".to_string());
+    }
+
+    transaction
+        .commit()
+        .map_err(|error| format!("Could not commit structured transcript transaction: {error}"))?;
+
+    get_meeting(connection, meeting_id)
+}
+
+fn list_transcript_segments(
+    connection: &Connection,
+    meeting_id: &str,
+) -> Result<Vec<TranscriptSegmentDetail>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT segment_index, offset_seconds, duration_seconds, speaker, COALESCE(text, '')
+             FROM transcript_segments
+             WHERE meeting_id = ?1 AND status = 'complete' AND TRIM(COALESCE(text, '')) <> ''
+             ORDER BY segment_index ASC",
+        )
+        .map_err(|error| format!("Could not prepare transcript segments: {error}"))?;
+
+    let rows = statement
+        .query_map(params![meeting_id], |row| {
+            Ok(TranscriptSegmentDetail {
+                index: row.get(0)?,
+                start_seconds: row.get(1)?,
+                duration_seconds: row.get(2)?,
+                speaker: row.get(3)?,
+                text: row.get(4)?,
+            })
+        })
+        .map_err(|error| format!("Could not read transcript segments: {error}"))?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Could not parse transcript segments: {error}"))
 }
 
 #[cfg(test)]

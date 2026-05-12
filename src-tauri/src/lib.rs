@@ -4,6 +4,7 @@ mod db;
 mod error;
 mod openai;
 mod transcription_audio;
+mod whisperx;
 
 use tauri::Manager;
 
@@ -20,6 +21,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_input_devices,
+            commands::check_whisperx_status,
+            commands::setup_whisperx,
             commands::list_meetings,
             commands::create_meeting,
             commands::get_meeting,

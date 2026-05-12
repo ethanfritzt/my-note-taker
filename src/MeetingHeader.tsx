@@ -57,8 +57,8 @@ function MeetingHeader({
 }: MeetingHeaderProps) {
   return (
     <div className="detail-header">
-      <div>
-        <p className="eyebrow">{formatDate(meeting.createdAt)}</p>
+      <div className="detail-title-block">
+        <div className="live-indicator" aria-hidden="true" />
         {isEditingTitle ? (
           <form className="title-edit-form" onSubmit={onSaveTitle}>
             <input
@@ -82,10 +82,11 @@ function MeetingHeader({
           <div className="title-display">
             <h2>{meeting.title}</h2>
             <button className="secondary-action compact-action" onClick={onStartEditingTitle} type="button">
-              Edit name
+              Edit
             </button>
           </div>
         )}
+        <span className="meeting-date">{formatDate(meeting.createdAt)}</span>
       </div>
       <div className="session-actions" aria-label="Session actions">
         <span className={`status-pill ${meeting.status}`}>

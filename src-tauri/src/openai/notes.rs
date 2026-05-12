@@ -56,7 +56,7 @@ pub async fn generate_notes(title: &str, transcript: &str) -> Result<String, Str
             ChatMessage {
                 role: "user",
                 content: format!(
-                    "Meeting title: {title}\n\nTranscript:\n{clean_transcript}\n\nCreate markdown notes with exactly these sections:\n\n## Summary\nA concise 3-5 bullet summary.\n\n## Key Decisions\nBullets for decisions made. Use 'None captured.' if none are present.\n\n## Action Items\nChecklist items using '- [ ] Owner: task' when an owner is clear, otherwise '- [ ] Task'. Use 'None captured.' if none are present.\n\n## Follow-Ups\nBullets for open questions, risks, or follow-ups. Use 'None captured.' if none are present."
+                    "Meeting title: {title}\n\nTranscript:\n{clean_transcript}\n\nCreate concise markdown notes with exactly these sections, in this order:\n\n## Summary\n- 3-5 bullets covering the main outcomes and status updates.\n\n## Key Decisions\n- Bullets for decisions made.\n- Use '- None captured.' if none are present.\n\n## Action Items\n- Checklist items only.\n- Use '- [ ] **Owner:** Task' when an owner is clear.\n- Use '- [ ] Task' when no owner is clear.\n- Use '- None captured.' if none are present.\n\n## Follow-Ups\n- Bullets for open questions, risks, or follow-ups.\n- Use '- None captured.' if none are present.\n\nFormatting rules:\n- Put one blank line between sections.\n- Keep each bullet to one sentence when possible.\n- Do not add an introduction or conclusion."
                 ),
             },
         ],

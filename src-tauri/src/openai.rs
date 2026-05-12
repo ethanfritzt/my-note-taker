@@ -2,12 +2,12 @@ mod audio_quality;
 mod notes;
 
 use std::{
+    error::Error as StdError,
     fs,
     path::Path,
     time::{Duration, SystemTime},
 };
 
-use futures::{stream, StreamExt};
 use reqwest::header::HeaderMap;
 use reqwest::multipart;
 use serde::Deserialize;
@@ -16,9 +16,8 @@ use audio_quality::validate_audio_quality;
 
 pub use notes::generate_notes;
 
-const OPENAI_TIMEOUT_SECONDS: u64 = 120;
+const OPENAI_TIMEOUT_SECONDS: u64 = 300;
 pub(super) const OPENAI_MAX_ATTEMPTS: usize = 3;
-const MAX_TRANSCRIPTION_CONCURRENCY: usize = 3;
 const RETRY_BASE_DELAY_MS: u64 = 500;
 const RETRY_MAX_DELAY_MS: u64 = 8_000;
 const SUPPORTED_TRANSCRIPTION_MODELS: &[&str] = &[
@@ -39,7 +38,7 @@ struct DiarizedTranscriptionResponse {
     segments: Vec<DiarizedSegment>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct DiarizedSegment {
     #[serde(rename = "type")]
     _segment_type: String,
@@ -47,9 +46,14 @@ struct DiarizedSegment {
     _id: String,
     start: f64,
     #[serde(rename = "end")]
-    _end: f64,
+    end: f64,
     text: String,
     speaker: String,
+}
+
+enum TranscriptionChunkResult {
+    Plain(String),
+    Diarized(Vec<DiarizedSegment>),
 }
 
 pub fn transcription_language() -> Option<String> {
@@ -58,6 +62,12 @@ pub fn transcription_language() -> Option<String> {
 
 pub fn transcription_prompt() -> Option<String> {
     clean_env_value("OPENAI_TRANSCRIPTION_PROMPT")
+}
+
+fn clean_transcription_prompt(prompt: Option<&str>) -> Option<String> {
+    prompt
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn clean_env_value(name: &str) -> Option<String> {
@@ -96,14 +106,13 @@ fn format_timestamp(seconds: f64) -> String {
     }
 }
 
-fn format_diarized_segments(segments: &[DiarizedSegment], offset_seconds: f64) -> String {
+fn format_diarized_segments(segments: &[DiarizedSegment]) -> String {
     segments
         .iter()
         .map(|segment| {
-            let adjusted_start = segment.start + offset_seconds;
             format!(
                 "[{}] {}: {}",
-                format_timestamp(adjusted_start),
+                format_timestamp(segment.start),
                 segment.speaker,
                 segment.text.trim()
             )
@@ -112,9 +121,14 @@ fn format_diarized_segments(segments: &[DiarizedSegment], offset_seconds: f64) -
         .join("\n")
 }
 
-pub async fn transcribe_audio(audio_path: &str, model: &str) -> Result<String, String> {
+pub async fn transcribe_audio(
+    audio_path: &str,
+    model: &str,
+    prompt: Option<&str>,
+) -> Result<String, String> {
     let api_key = openai_api_key()?;
     let model = validate_transcription_model(model)?.to_string();
+    let prompt = clean_transcription_prompt(prompt).or_else(transcription_prompt);
 
     let path = Path::new(audio_path).to_path_buf();
 
@@ -132,88 +146,63 @@ pub async fn transcribe_audio(audio_path: &str, model: &str) -> Result<String, S
     .map_err(|error| format!("Transcription audio preparation task failed: {error}"))??;
 
     eprintln!(
-        "Transcription audio quality: duration={:.2}s, peak={}, rms={:.4}, speech_frame_ratio={:.3}, chunks={}",
+        "Transcription audio quality: duration={:.2}s, peak={}, rms={:.4}, speech_frame_ratio={:.3}",
         quality.duration_seconds,
         quality.peak_amplitude,
         quality.normalized_rms,
-        quality.speech_frame_ratio,
-        prepared_audio.chunks.len()
+        quality.speech_frame_ratio
     );
 
-    for (index, chunk) in prepared_audio.chunks.iter().enumerate() {
-        if let Ok(metadata) = fs::metadata(&chunk.path) {
-            let audio_bytes = metadata.len().saturating_sub(44);
-            let duration_seconds = audio_bytes as f64
-                / crate::transcription_audio::TRANSCRIPTION_SAMPLE_RATE as f64
-                / 2.0;
-            eprintln!(
-                "Transcription chunk {}/{}: duration={:.2}s, size={:.2}MB",
-                index + 1,
-                prepared_audio.chunks.len(),
-                duration_seconds,
-                metadata.len() as f64 / 1024.0 / 1024.0
-            );
-        }
+    if let Ok(metadata) = fs::metadata(&prepared_audio.path) {
+        let audio_bytes = metadata.len().saturating_sub(44);
+        let duration_seconds =
+            audio_bytes as f64 / crate::transcription_audio::TRANSCRIPTION_SAMPLE_RATE as f64 / 2.0;
+        eprintln!(
+            "Prepared transcription audio: duration={:.2}s, size={:.2}MB",
+            duration_seconds,
+            metadata.len() as f64 / 1024.0 / 1024.0
+        );
     }
 
     let client = openai_client()?;
 
-    let chunk_count = prepared_audio.chunks.len();
-    let upload_inputs = prepared_audio
-        .chunks
-        .iter()
-        .enumerate()
-        .map(|(index, chunk)| (index + 1, chunk.path.clone(), chunk.offset_seconds))
-        .collect::<Vec<_>>();
+    eprintln!(
+        "Prepared OpenAI transcription audio chunks: count={}",
+        prepared_audio.chunks.len()
+    );
 
-    let results = stream::iter(upload_inputs.into_iter().map(
-        |(chunk_index, chunk_path, offset_seconds)| {
-            let client = client.clone();
-            let api_key = api_key.clone();
-            let model = model.clone();
+    let mut chunk_results = Vec::new();
 
-            async move {
-                transcribe_audio_chunk(
-                    &client,
-                    &api_key,
-                    &model,
-                    &chunk_path,
-                    chunk_index,
-                    chunk_count,
-                    offset_seconds,
-                )
-                .await
-            }
-        },
-    ))
-    .buffered(MAX_TRANSCRIPTION_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await;
-
-    let mut transcripts = Vec::new();
-    for result in results {
-        let transcript = result?;
-        if !transcript.trim().is_empty() {
-            transcripts.push(transcript.trim().to_string());
-        }
+    for (index, chunk) in prepared_audio.chunks.iter().enumerate() {
+        eprintln!(
+            "Transcribing OpenAI audio chunk {}/{}: start={:.2}s, path={}",
+            index + 1,
+            prepared_audio.chunks.len(),
+            chunk.start_seconds,
+            chunk.path.display()
+        );
+        chunk_results.push(
+            transcribe_audio_file(&client, &api_key, &model, &chunk.path, prompt.as_deref())
+                .await?,
+        );
     }
 
-    if transcripts.is_empty() {
-        return Err("OpenAI returned an empty transcript for all audio chunks".to_string());
+    let transcript = merge_chunk_results(&model, chunk_results, &prepared_audio.chunks)?;
+
+    if transcript.trim().is_empty() {
+        return Err("OpenAI returned an empty transcript".to_string());
     }
 
-    Ok(transcripts.join("\n"))
+    Ok(transcript.trim().to_string())
 }
 
-async fn transcribe_audio_chunk(
+async fn transcribe_audio_file(
     client: &reqwest::Client,
     api_key: &str,
     model: &str,
     path: &Path,
-    chunk_index: usize,
-    chunk_count: usize,
-    offset_seconds: f64,
-) -> Result<String, String> {
+    prompt: Option<&str>,
+) -> Result<TranscriptionChunkResult, String> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -221,9 +210,8 @@ async fn transcribe_audio_chunk(
         .to_string();
 
     // Read audio bytes once, outside the retry loop.
-    let audio = fs::read(path).map_err(|error| {
-        format!("Could not read normalized recording chunk {chunk_index}/{chunk_count}: {error}")
-    })?;
+    let audio =
+        fs::read(path).map_err(|error| format!("Could not read normalized recording: {error}"))?;
 
     let mut last_error = None;
 
@@ -231,11 +219,7 @@ async fn transcribe_audio_chunk(
         let file_part = multipart::Part::bytes(audio.clone())
             .file_name(file_name.clone())
             .mime_str("audio/wav")
-            .map_err(|error| {
-                format!(
-                    "Could not prepare recording chunk {chunk_index}/{chunk_count} upload: {error}"
-                )
-            })?;
+            .map_err(|error| format!("Could not prepare recording upload: {error}"))?;
 
         let mut form = multipart::Form::new()
             .text("model", model.to_string())
@@ -248,13 +232,12 @@ async fn transcribe_audio_chunk(
 
         // Diarize model does not support the prompt parameter.
         if !is_diarize_model(model) {
-            if let Some(prompt) = transcription_prompt() {
-                form = form.text("prompt", prompt);
+            if let Some(prompt) = prompt {
+                form = form.text("prompt", prompt.to_string());
             }
         }
 
-        // Diarize model requires chunking_strategy for audio longer than 30 seconds
-        // and must use diarized_json to receive speaker annotations.
+        // Diarization models require chunking_strategy even when local chunking keeps requests bounded.
         if is_diarize_model(model) {
             form = form.text("chunking_strategy", "auto");
             form = form.text("response_format", "diarized_json");
@@ -273,7 +256,8 @@ async fn transcribe_audio_chunk(
             Ok(response) => response,
             Err(error) => {
                 let error_msg = format!(
-                    "OpenAI transcription request failed for chunk {chunk_index}/{chunk_count}: {error}"
+                    "OpenAI transcription request failed: {}",
+                    describe_reqwest_error(&error)
                 );
                 eprintln!("{error_msg}");
                 if should_retry_request_error(&error) && attempt < OPENAI_MAX_ATTEMPTS {
@@ -293,9 +277,7 @@ async fn transcribe_audio_chunk(
                 .text()
                 .await
                 .unwrap_or_else(|_| "Could not read OpenAI error response".to_string());
-            let error = format!(
-                "OpenAI transcription failed for chunk {chunk_index}/{chunk_count} ({status}): {body}"
-            );
+            let error = format!("OpenAI transcription failed ({status}): {body}");
 
             if should_retry_status(status) && attempt < OPENAI_MAX_ATTEMPTS {
                 last_error = Some(error);
@@ -312,34 +294,127 @@ async fn transcribe_audio_chunk(
                 .json::<DiarizedTranscriptionResponse>()
                 .await
                 .map_err(|error| {
-                    format!(
-                        "Could not parse OpenAI diarized transcription response for chunk {chunk_index}/{chunk_count}: {error}"
-                    )
+                    format!("Could not parse OpenAI diarized transcription response: {error}")
                 })?;
 
-            let formatted = format_diarized_segments(&diarized.segments, offset_seconds);
-            return Ok(formatted);
+            return Ok(TranscriptionChunkResult::Diarized(diarized.segments));
         } else {
-            let transcription = response
-                .json::<TranscriptionResponse>()
-                .await
-                .map_err(|error| {
-                    format!(
-                        "Could not parse OpenAI transcription response for chunk {chunk_index}/{chunk_count}: {error}"
-                    )
-                })?;
+            let transcription =
+                response
+                    .json::<TranscriptionResponse>()
+                    .await
+                    .map_err(|error| {
+                        format!("Could not parse OpenAI transcription response: {error}")
+                    })?;
 
-            return Ok(transcription.text);
+            return Ok(TranscriptionChunkResult::Plain(transcription.text));
         }
     }
 
-    Err(last_error.unwrap_or_else(|| {
-        format!("OpenAI transcription failed for chunk {chunk_index}/{chunk_count}")
-    }))
+    Err(last_error.unwrap_or_else(|| "OpenAI transcription failed".to_string()))
+}
+
+fn merge_chunk_results(
+    model: &str,
+    results: Vec<TranscriptionChunkResult>,
+    chunks: &[crate::transcription_audio::PreparedAudioChunk],
+) -> Result<String, String> {
+    if is_diarize_model(model) {
+        let mut segments = Vec::new();
+
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                TranscriptionChunkResult::Diarized(chunk_segments) => {
+                    segments.extend(offset_diarized_segments(
+                        chunk_segments,
+                        chunks
+                            .get(index)
+                            .map(|chunk| chunk.start_seconds)
+                            .unwrap_or(0.0),
+                        index,
+                    ));
+                }
+                TranscriptionChunkResult::Plain(_) => {
+                    return Err("OpenAI returned plain text for diarized transcription".to_string())
+                }
+            }
+        }
+
+        Ok(format_diarized_segments(&segments))
+    } else {
+        let mut transcript = String::new();
+
+        for result in results {
+            match result {
+                TranscriptionChunkResult::Plain(text) => {
+                    let text = text.trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if !transcript.is_empty() {
+                        transcript.push_str("\n\n");
+                    }
+                    transcript.push_str(text);
+                }
+                TranscriptionChunkResult::Diarized(_) => {
+                    return Err("OpenAI returned diarized data for plain transcription".to_string())
+                }
+            }
+        }
+
+        Ok(transcript)
+    }
+}
+
+fn offset_diarized_segments(
+    segments: Vec<DiarizedSegment>,
+    offset_seconds: f64,
+    chunk_index: usize,
+) -> Vec<DiarizedSegment> {
+    segments
+        .into_iter()
+        .filter_map(|mut segment| {
+            if chunk_index > 0
+                && segment.start < crate::transcription_audio::OPENAI_CHUNK_OVERLAP_SECONDS as f64
+            {
+                return None;
+            }
+
+            segment.start += offset_seconds;
+            segment.end += offset_seconds;
+            Some(segment)
+        })
+        .collect()
 }
 
 pub(super) fn should_retry_request_error(error: &reqwest::Error) -> bool {
-    error.is_timeout() || error.is_connect()
+    !error.is_builder()
+}
+
+fn describe_reqwest_error(error: &reqwest::Error) -> String {
+    let mut details = vec![error.to_string()];
+    let flags = [
+        ("timeout", error.is_timeout()),
+        ("connect", error.is_connect()),
+        ("body", error.is_body()),
+        ("request", error.is_request()),
+        ("builder", error.is_builder()),
+    ]
+    .into_iter()
+    .filter_map(|(name, enabled)| enabled.then_some(name))
+    .collect::<Vec<_>>();
+
+    if !flags.is_empty() {
+        details.push(format!("kind={}", flags.join(",")));
+    }
+
+    let mut source = error.source();
+    while let Some(error_source) = source {
+        details.push(format!("source={error_source}"));
+        source = error_source.source();
+    }
+
+    details.join("; ")
 }
 
 pub fn openai_api_key() -> Result<String, String> {
@@ -399,8 +474,81 @@ mod tests {
     use hound::{SampleFormat, WavSpec, WavWriter};
     use std::{
         fs,
+        path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn merge_plain_chunk_results_joins_text() {
+        let chunks = vec![
+            crate::transcription_audio::PreparedAudioChunk {
+                path: PathBuf::from("chunk-1.wav"),
+                start_seconds: 0.0,
+            },
+            crate::transcription_audio::PreparedAudioChunk {
+                path: PathBuf::from("chunk-2.wav"),
+                start_seconds: 595.0,
+            },
+        ];
+        let result = merge_chunk_results(
+            "gpt-4o-transcribe",
+            vec![
+                TranscriptionChunkResult::Plain("first chunk".to_string()),
+                TranscriptionChunkResult::Plain("second chunk".to_string()),
+            ],
+            &chunks,
+        )
+        .expect("plain chunks should merge");
+
+        assert_eq!(result, "first chunk\n\nsecond chunk");
+    }
+
+    #[test]
+    fn merge_diarized_chunk_results_offsets_timestamps_and_skips_overlap() {
+        let chunks = vec![
+            crate::transcription_audio::PreparedAudioChunk {
+                path: PathBuf::from("chunk-1.wav"),
+                start_seconds: 0.0,
+            },
+            crate::transcription_audio::PreparedAudioChunk {
+                path: PathBuf::from("chunk-2.wav"),
+                start_seconds: 595.0,
+            },
+        ];
+        let result = merge_chunk_results(
+            "gpt-4o-transcribe-diarize",
+            vec![
+                TranscriptionChunkResult::Diarized(vec![diarized_segment(
+                    10.0,
+                    12.0,
+                    "SPEAKER_00",
+                    "hello",
+                )]),
+                TranscriptionChunkResult::Diarized(vec![
+                    diarized_segment(3.0, 4.0, "SPEAKER_00", "overlap"),
+                    diarized_segment(6.0, 8.0, "SPEAKER_01", "world"),
+                ]),
+            ],
+            &chunks,
+        )
+        .expect("diarized chunks should merge");
+
+        assert_eq!(
+            result,
+            "[00:10] SPEAKER_00: hello\n[10:01] SPEAKER_01: world"
+        );
+    }
+
+    fn diarized_segment(start: f64, end: f64, speaker: &str, text: &str) -> DiarizedSegment {
+        DiarizedSegment {
+            _segment_type: "speech".to_string(),
+            _id: "segment".to_string(),
+            start,
+            end,
+            text: text.to_string(),
+            speaker: speaker.to_string(),
+        }
+    }
 
     #[test]
     fn test_diarize_api_with_real_openai() {
@@ -413,7 +561,7 @@ mod tests {
         let path = create_test_wav();
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let result = runtime.block_on(async {
-            transcribe_audio(path.to_str().unwrap(), "gpt-4o-transcribe-diarize").await
+            transcribe_audio(path.to_str().unwrap(), "gpt-4o-transcribe-diarize", None).await
         });
 
         match result {

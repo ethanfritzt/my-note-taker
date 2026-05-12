@@ -1,1 +1,1 @@
-export type ActiveView = 'meetings' | 'settings';
+export type ActiveView = 'dashboard' | 'meeting' | 'history' | 'settings';

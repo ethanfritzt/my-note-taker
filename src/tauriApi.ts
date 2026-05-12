@@ -15,7 +15,16 @@ export type MeetingDetail = MeetingSummary & {
   endedAt: string | null;
   audioPath: string | null;
   transcript: string | null;
+  transcriptSegments: TranscriptSegmentDetail[];
   notes: string | null;
+};
+
+export type TranscriptSegmentDetail = {
+  index: number;
+  startSeconds: number;
+  durationSeconds: number | null;
+  speaker: string | null;
+  text: string;
 };
 
 export type InputDeviceInfo = {
@@ -31,6 +40,22 @@ export type InputDeviceConfig = {
   sampleRate: number;
 };
 
+export type WhisperXStatus = {
+  installed: boolean;
+  managedCommand: string;
+  activeCommand: string;
+  version: string | null;
+  error: string | null;
+};
+
+export type WhisperXSetupProgressEvent = {
+  phase: string;
+  message: string;
+  done: boolean;
+  success: boolean;
+  error: string | null;
+};
+
 export type TranscriptionStartedEvent = {
   meetingId: string;
 };
@@ -42,12 +67,23 @@ export type TranscriptionCompleteEvent = {
 };
 
 export type TranscriptionModel =
+  | 'whisperx'
   | 'gpt-4o-transcribe'
   | 'gpt-4o-transcribe-diarize'
   | 'whisper-1';
 
+export type WhisperXDevice = 'cpu' | 'cuda';
+
 export function listInputDevices() {
   return invoke<InputDeviceInfo[]>('list_input_devices');
+}
+
+export function checkWhisperXStatus() {
+  return invoke<WhisperXStatus>('check_whisperx_status');
+}
+
+export function setupWhisperX() {
+  return invoke<WhisperXStatus>('setup_whisperx');
 }
 
 export function listMeetings() {
@@ -74,16 +110,29 @@ export function deleteMeeting(meetingId: string) {
   return invoke<void>('delete_meeting', { meetingId });
 }
 
-export function startRecording(meetingId: string, deviceName: string | null) {
+export function startRecording(
+  meetingId: string,
+  deviceName: string | null,
+) {
   return invoke<MeetingDetail>('start_recording', { meetingId, deviceName });
 }
 
-export function stopRecording(meetingId: string, model: TranscriptionModel) {
-  return invoke<MeetingDetail>('stop_recording', { meetingId, model });
+export function stopRecording(
+  meetingId: string,
+  model: TranscriptionModel,
+  prompt: string | null,
+  whisperxDevice: WhisperXDevice,
+) {
+  return invoke<MeetingDetail>('stop_recording', { meetingId, model, prompt, whisperxDevice });
 }
 
-export function transcribeMeeting(meetingId: string, model: TranscriptionModel) {
-  return invoke<MeetingDetail>('transcribe_meeting', { meetingId, model });
+export function transcribeMeeting(
+  meetingId: string,
+  model: TranscriptionModel,
+  prompt: string | null,
+  whisperxDevice: WhisperXDevice,
+) {
+  return invoke<MeetingDetail>('transcribe_meeting', { meetingId, model, prompt, whisperxDevice });
 }
 
 export function generateNotes(meetingId: string) {

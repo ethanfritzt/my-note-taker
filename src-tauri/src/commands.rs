@@ -10,12 +10,25 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
     audio::{InputDeviceInfo, RecordingState},
-    db::{AppState, MeetingDetail, MeetingStatus, MeetingSummary},
+    db::{
+        AppState, FinalTranscriptSegment, FinalTranscriptWord, MeetingDetail, MeetingStatus,
+        MeetingSummary,
+    },
     error::{AppError, AppResult},
 };
 
 const TRANSCRIPTION_STARTED_EVENT: &str = "transcription-started";
 const TRANSCRIPTION_COMPLETE_EVENT: &str = "transcription-complete";
+const WHISPERX_MODEL_ID: &str = "whisperx";
+
+enum TranscriptionOutput {
+    Plain(String),
+    Structured {
+        text: String,
+        segments: Vec<crate::whisperx::TranscriptSegment>,
+        words: Vec<crate::whisperx::TranscriptWord>,
+    },
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +54,151 @@ fn lock_db(state: &AppState) -> AppResult<MutexGuard<'_, Connection>> {
         .db
         .lock()
         .map_err(|_| AppError::from("Database connection is unavailable"))
+}
+
+struct TranscriptionLease {
+    state: AppState,
+    meeting_id: String,
+}
+
+impl Drop for TranscriptionLease {
+    fn drop(&mut self) {
+        if let Ok(mut active_transcriptions) = self.state.active_transcriptions.lock() {
+            active_transcriptions.remove(&self.meeting_id);
+        }
+    }
+}
+
+fn acquire_transcription(state: &AppState, meeting_id: &str) -> AppResult<TranscriptionLease> {
+    let mut active_transcriptions = state
+        .active_transcriptions
+        .lock()
+        .map_err(|_| AppError::from("Transcription state is unavailable"))?;
+
+    if !active_transcriptions.insert(meeting_id.to_string()) {
+        return Err("Transcription is already in progress for this meeting".into());
+    }
+
+    Ok(TranscriptionLease {
+        state: state.clone(),
+        meeting_id: meeting_id.to_string(),
+    })
+}
+
+fn is_whisperx_model(model: &str) -> bool {
+    model.trim() == WHISPERX_MODEL_ID
+}
+
+async fn transcribe_audio_for_model(
+    app: Option<&AppHandle>,
+    audio_path: &str,
+    model: &str,
+    prompt: Option<&str>,
+    whisperx_device: Option<&str>,
+) -> Result<TranscriptionOutput, String> {
+    if is_whisperx_model(model) {
+        let managed_command = match app {
+            Some(app) => crate::whisperx::managed_command(app)?,
+            None => None,
+        };
+        let result = crate::whisperx::transcribe_audio(
+            audio_path,
+            prompt,
+            managed_command,
+            crate::whisperx::WhisperXOptions {
+                device: whisperx_device.map(str::to_string),
+            },
+        )
+        .await?;
+        Ok(TranscriptionOutput::Structured {
+            text: result.text,
+            segments: result.segments,
+            words: result.words,
+        })
+    } else {
+        crate::openai::transcribe_audio(audio_path, model, prompt)
+            .await
+            .map(TranscriptionOutput::Plain)
+    }
+}
+
+#[tauri::command]
+pub async fn check_whisperx_status(app: AppHandle) -> AppResult<crate::whisperx::WhisperXStatus> {
+    crate::whisperx::check_status(app)
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn setup_whisperx(app: AppHandle) -> AppResult<crate::whisperx::WhisperXStatus> {
+    crate::whisperx::setup(app).await.map_err(AppError::from)
+}
+
+fn save_transcription_output(
+    db: &rusqlite::Connection,
+    meeting_id: &str,
+    audio_path: &str,
+    model: &str,
+    output: TranscriptionOutput,
+) -> Result<MeetingDetail, String> {
+    match output {
+        TranscriptionOutput::Plain(transcript) => {
+            crate::db::save_transcript(db, meeting_id, &transcript, "openai", model)
+        }
+        TranscriptionOutput::Structured {
+            text,
+            segments,
+            words,
+        } => {
+            let db_segments = segments
+                .iter()
+                .enumerate()
+                .map(|(index, segment)| FinalTranscriptSegment {
+                    segment_index: index as i64 + 1,
+                    audio_path,
+                    text: &segment.text,
+                    speaker: segment.speaker.as_deref(),
+                    provider: "whisperx",
+                    model,
+                    offset_seconds: segment.start,
+                    duration_seconds: (segment.end - segment.start).max(0.0),
+                })
+                .collect::<Vec<_>>();
+            let db_words = words
+                .iter()
+                .enumerate()
+                .map(|(index, word)| FinalTranscriptWord {
+                    segment_index: segment_index_for_word(&segments, word.start),
+                    word_index: index as i64 + 1,
+                    word: &word.word,
+                    speaker: word.speaker.as_deref(),
+                    start_seconds: word.start,
+                    end_seconds: word.end,
+                    score: word.score,
+                })
+                .collect::<Vec<_>>();
+
+            crate::db::save_transcript_with_segments(
+                db,
+                meeting_id,
+                &text,
+                "whisperx",
+                model,
+                &db_segments,
+                &db_words,
+            )
+        }
+    }
+}
+
+fn segment_index_for_word(
+    segments: &[crate::whisperx::TranscriptSegment],
+    start: f64,
+) -> Option<i64> {
+    segments
+        .iter()
+        .position(|segment| start >= segment.start && start <= segment.end)
+        .map(|index| index as i64 + 1)
 }
 
 #[tauri::command]
@@ -336,6 +494,8 @@ pub fn start_recording(
 pub async fn stop_recording(
     meeting_id: String,
     model: String,
+    prompt: Option<String>,
+    whisperx_device: Option<String>,
     app: AppHandle,
     app_state: State<'_, AppState>,
     recording_state: State<'_, RecordingState>,
@@ -380,6 +540,15 @@ pub async fn stop_recording(
     let audio_path = recording.audio_path.clone();
     let meeting_id_clone = meeting_id.clone();
 
+    let transcription_lease = match acquire_transcription(&state_clone, &meeting_id_clone) {
+        Ok(lease) => lease,
+        Err(error) => {
+            let db = lock_db(app_state.inner())?;
+            eprintln!("Transcription already active after stop: {error}");
+            return crate::db::get_meeting(&db, &meeting_id).map_err(AppError::from);
+        }
+    };
+
     let _ = app.emit(
         TRANSCRIPTION_STARTED_EVENT,
         TranscriptionStartedEvent {
@@ -388,17 +557,28 @@ pub async fn stop_recording(
     );
 
     let transcription_model = model.clone();
+    let transcription_prompt = prompt.clone();
+    let transcription_whisperx_device = whisperx_device.clone();
     tauri::async_runtime::spawn(async move {
-        match crate::openai::transcribe_audio(&audio_path, &transcription_model).await {
-            Ok(transcript) => {
+        let _transcription_lease = transcription_lease;
+        match transcribe_audio_for_model(
+            Some(&app_handle),
+            &audio_path,
+            &transcription_model,
+            transcription_prompt.as_deref(),
+            transcription_whisperx_device.as_deref(),
+        )
+        .await
+        {
+            Ok(output) => {
                 let result = (|| -> AppResult<()> {
                     let db = lock_db(&state_clone)?;
-                    crate::db::save_transcript(
+                    save_transcription_output(
                         &db,
                         &meeting_id_clone,
-                        &transcript,
-                        "openai",
+                        &audio_path,
                         &transcription_model,
+                        output,
                     )
                     .map_err(AppError::from)?;
                     Ok(())
@@ -443,6 +623,9 @@ pub async fn stop_recording(
 pub async fn transcribe_meeting(
     meeting_id: String,
     model: String,
+    prompt: Option<String>,
+    whisperx_device: Option<String>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<MeetingDetail> {
     let audio_path = {
@@ -458,14 +641,21 @@ pub async fn transcribe_meeting(
             .ok_or_else(|| AppError::from("Record audio before transcribing this meeting"))?
     };
 
-    let transcript = crate::openai::transcribe_audio(&audio_path, &model)
-        .await
-        .map_err(AppError::from)?;
+    let _transcription_lease = acquire_transcription(state.inner(), &meeting_id)?;
+
+    let output = transcribe_audio_for_model(
+        Some(&app),
+        &audio_path,
+        &model,
+        prompt.as_deref(),
+        whisperx_device.as_deref(),
+    )
+    .await
+    .map_err(AppError::from)?;
 
     let db = lock_db(state.inner())?;
 
-    crate::db::save_transcript(&db, &meeting_id, &transcript, "openai", &model)
-        .map_err(AppError::from)
+    save_transcription_output(&db, &meeting_id, &audio_path, &model, output).map_err(AppError::from)
 }
 
 #[tauri::command]

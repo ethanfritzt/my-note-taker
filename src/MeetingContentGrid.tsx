@@ -1,5 +1,20 @@
-import { useDeferredValue, useState, type ReactNode } from 'react';
+import {
+  Children,
+  cloneElement,
+  isValidElement,
+  useDeferredValue,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { formatTranscriptDisplay, parseSpeakerTranscript, type TranscriptMessage } from './formatters';
+import type { TranscriptSegmentDetail } from './tauriApi';
 
 type MeetingContentGridProps = {
   isGeneratingNotes: boolean;
@@ -8,9 +23,14 @@ type MeetingContentGridProps = {
   isTranscribing: boolean;
   notesDraft: string;
   transcript: string | null;
+  transcriptSegments: TranscriptSegmentDetail[];
   onNotesChange: (notes: string) => void;
   onSaveNotes: () => void;
 };
+
+const DEFAULT_NOTES_PANEL_WIDTH = 640;
+const MIN_NOTES_PANEL_WIDTH = 420;
+const MIN_TRANSCRIPT_WIDTH = 560;
 
 function MeetingContentGrid({
   isGeneratingNotes,
@@ -19,24 +39,78 @@ function MeetingContentGrid({
   isTranscribing,
   notesDraft,
   transcript,
+  transcriptSegments,
   onNotesChange,
   onSaveNotes,
 }: MeetingContentGridProps) {
   const [transcriptSearch, setTranscriptSearch] = useState('');
   const [notesView, setNotesView] = useState<'edit' | 'preview'>('edit');
+  const [notesPanelWidth, setNotesPanelWidth] = useState(DEFAULT_NOTES_PANEL_WIDTH);
+  const [isResizingNotes, setIsResizingNotes] = useState(false);
+  const contentGridRef = useRef<HTMLDivElement>(null);
+  const resizeStartRef = useRef({ pointerX: 0, width: DEFAULT_NOTES_PANEL_WIDTH });
   const deferredTranscriptSearch = useDeferredValue(transcriptSearch);
   const cleanSearch = deferredTranscriptSearch.trim();
-  const speakerMessages = parseSpeakerTranscript(transcript);
+  const structuredMessages = mergeTranscriptMessages(transcriptSegments.map(segmentToMessage));
+  const speakerMessages = structuredMessages.length > 0 ? structuredMessages : parseSpeakerTranscript(transcript);
   const hasTranscript = Boolean(transcript?.trim());
   const filteredMessages = cleanSearch
     ? speakerMessages.filter((message) => messageMatchesSearch(message, cleanSearch))
     : speakerMessages;
   const transcriptMatchCount = countTranscriptMatches(transcript, cleanSearch);
   const rawTranscriptHasSearchMatch = Boolean(transcript && matchesSearch(transcript, cleanSearch));
+  const contentGridStyle = {
+    '--notes-panel-width': `${notesPanelWidth}px`,
+  } as CSSProperties;
+
+  function getConstrainedNotesPanelWidth(width: number) {
+    const gridWidth = contentGridRef.current?.clientWidth ?? window.innerWidth;
+    const maxWidth = Math.max(MIN_NOTES_PANEL_WIDTH, gridWidth - MIN_TRANSCRIPT_WIDTH);
+
+    return Math.min(Math.max(width, MIN_NOTES_PANEL_WIDTH), maxWidth);
+  }
+
+  function startResizingNotes(event: PointerEvent<HTMLButtonElement>) {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    resizeStartRef.current = { pointerX: event.clientX, width: notesPanelWidth };
+    setIsResizingNotes(true);
+  }
+
+  function resizeNotes(event: PointerEvent<HTMLButtonElement>) {
+    if (!isResizingNotes) {
+      return;
+    }
+
+    const pointerDelta = resizeStartRef.current.pointerX - event.clientX;
+    setNotesPanelWidth(getConstrainedNotesPanelWidth(resizeStartRef.current.width + pointerDelta));
+  }
+
+  function stopResizingNotes(event: PointerEvent<HTMLButtonElement>) {
+    if (!isResizingNotes) {
+      return;
+    }
+
+    event.currentTarget.releasePointerCapture(event.pointerId);
+    setIsResizingNotes(false);
+  }
+
+  function resizeNotesWithKeyboard(event: KeyboardEvent<HTMLButtonElement>) {
+    const resizeAmount = event.shiftKey ? 80 : 24;
+
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      setNotesPanelWidth((width) => getConstrainedNotesPanelWidth(width + resizeAmount));
+    }
+
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      setNotesPanelWidth((width) => getConstrainedNotesPanelWidth(width - resizeAmount));
+    }
+  }
 
   function renderTranscript() {
     if (isTranscribing && !isRecording) {
-      return <p className="transcript-status">Transcribing recording with OpenAI...</p>;
+      return <p className="transcript-status">Transcribing recording...</p>;
     }
 
     if (speakerMessages.length > 0) {
@@ -79,12 +153,17 @@ function MeetingContentGrid({
   }
 
   return (
-    <div className="content-grid">
-      <article className="content-card transcript-card">
-        <div className="card-heading">
-          <p className="eyebrow">OpenAI transcript</p>
-          <h3>Transcript</h3>
-        </div>
+    <div
+      className={isResizingNotes ? 'content-grid resizing-notes' : 'content-grid'}
+      ref={contentGridRef}
+      style={contentGridStyle}
+    >
+      <section className="transcript-canvas" aria-label="Meeting transcript">
+        <div className="transcript-toolbar">
+          <div className="card-heading">
+            <p className="eyebrow">Transcript</p>
+            <h3>Live Transcript</h3>
+          </div>
         {hasTranscript ? (
           <div className="transcript-search" role="search">
             <label className="sr-only" htmlFor="transcript-search">
@@ -105,15 +184,31 @@ function MeetingContentGrid({
             ) : null}
           </div>
         ) : null}
-        {renderTranscript()}
-      </article>
+        </div>
+        <div className="transcript-scroll">
+          {renderTranscript()}
+        </div>
+      </section>
 
-      <article className="content-card notes-card">
-        <div className="card-heading split-heading">
+      <button
+        aria-label="Resize meeting notes panel"
+        aria-valuemax={900}
+        aria-valuemin={MIN_NOTES_PANEL_WIDTH}
+        aria-valuenow={notesPanelWidth}
+        className="notes-resize-handle"
+        onKeyDown={resizeNotesWithKeyboard}
+        onPointerCancel={stopResizingNotes}
+        onPointerDown={startResizingNotes}
+        onPointerMove={resizeNotes}
+        onPointerUp={stopResizingNotes}
+        type="button"
+      />
+
+      <aside className="notes-sidebar" aria-label="Meeting notes">
+        <div className="notes-sidebar-heading split-heading">
           <div>
             <p className="eyebrow">Meeting notes</p>
             <h3>Notes</h3>
-            <p className="notes-helper">Generated notes can be edited here before saving.</p>
           </div>
           <div className="notes-actions">
             <div className="notes-view-toggle" aria-label="Notes view">
@@ -144,18 +239,38 @@ function MeetingContentGrid({
             </button>
           </div>
         </div>
-        {notesView === 'preview' ? (
-          <MarkdownPreview markdown={notesDraft} isGeneratingNotes={isGeneratingNotes} />
-        ) : (
-          <textarea
-            aria-label="Meeting notes"
-            disabled={isGeneratingNotes}
-            onChange={(event) => onNotesChange(event.currentTarget.value)}
-            placeholder="Generated notes will appear here. You can also write notes manually."
-            value={isGeneratingNotes ? 'Generating structured notes with OpenAI...' : notesDraft}
-          />
-        )}
-      </article>
+        <div className="notes-sidebar-body">
+          <section className="notes-summary-card">
+            <div className="notes-card-title">
+              <span aria-hidden="true">*</span>
+              <h4>Live Summary</h4>
+            </div>
+            <p>{notesDraft.trim() ? 'Generated meeting notes are ready to review, edit, and save.' : 'Generate notes after transcription to create a structured summary here.'}</p>
+          </section>
+
+          <section className="notes-editor-panel">
+            <div className="notes-card-title muted-title">
+              <span aria-hidden="true">#</span>
+              <h4>Scratchpad</h4>
+            </div>
+            {notesView === 'preview' ? (
+              <MarkdownPreview
+                markdown={notesDraft}
+                isGeneratingNotes={isGeneratingNotes}
+                onMarkdownChange={onNotesChange}
+              />
+            ) : (
+              <textarea
+                aria-label="Meeting notes"
+                disabled={isGeneratingNotes}
+                onChange={(event) => onNotesChange(event.currentTarget.value)}
+                placeholder="Type personal notes here in markdown..."
+                value={isGeneratingNotes ? 'Generating structured notes with OpenAI...' : notesDraft}
+              />
+            )}
+          </section>
+        </div>
+      </aside>
     </div>
   );
 }
@@ -163,9 +278,10 @@ function MeetingContentGrid({
 type MarkdownPreviewProps = {
   isGeneratingNotes: boolean;
   markdown: string;
+  onMarkdownChange: (markdown: string) => void;
 };
 
-function MarkdownPreview({ isGeneratingNotes, markdown }: MarkdownPreviewProps) {
+function MarkdownPreview({ isGeneratingNotes, markdown, onMarkdownChange }: MarkdownPreviewProps) {
   if (isGeneratingNotes) {
     return <p className="notes-preview notes-preview-empty">Generating structured notes with OpenAI...</p>;
   }
@@ -174,141 +290,107 @@ function MarkdownPreview({ isGeneratingNotes, markdown }: MarkdownPreviewProps) 
     return <p className="notes-preview notes-preview-empty">Generated notes will appear here.</p>;
   }
 
-  return <div className="notes-preview">{renderMarkdownBlocks(markdown)}</div>;
+  return (
+    <div className="notes-preview">
+      <ReactMarkdown
+        components={{
+          li({ children, className, node, ...props }) {
+            const isTaskListItem = className?.split(' ').includes('task-list-item');
+            const lineNumber = node?.position?.start.line;
+
+            if (!isTaskListItem || lineNumber === undefined) {
+              return (
+                <li className={className} {...props}>
+                  {children}
+                </li>
+              );
+            }
+
+            return (
+              <li className={className} {...props}>
+                {replaceTaskCheckbox(children, markdown, lineNumber, onMarkdownChange)}
+              </li>
+            );
+          },
+          input({ checked, type, ...props }) {
+            return (
+              <input
+                {...props}
+                checked={Boolean(checked)}
+                type={type}
+              />
+            );
+          },
+        }}
+        remarkPlugins={[remarkGfm]}
+        skipHtml
+      >
+        {markdown}
+      </ReactMarkdown>
+    </div>
+  );
 }
 
-type MarkdownBlock =
-  | { type: 'heading'; level: number; text: string }
-  | { type: 'paragraph'; text: string }
-  | { type: 'list'; ordered: boolean; items: MarkdownListItem[] };
-
-type MarkdownListItem = {
-  checked?: boolean;
-  text: string;
-};
-
-function renderMarkdownBlocks(markdown: string) {
-  return parseMarkdownBlocks(markdown).map((block, index) => {
-    if (block.type === 'heading') {
-      const HeadingTag = `h${Math.min(block.level, 4)}` as 'h1' | 'h2' | 'h3' | 'h4';
-
-      return <HeadingTag key={`${block.text}-${index}`}>{renderInlineMarkdown(block.text)}</HeadingTag>;
+function replaceTaskCheckbox(
+  children: ReactNode,
+  markdown: string,
+  lineNumber: number,
+  onMarkdownChange: (markdown: string) => void,
+): ReactNode {
+  return Children.map(children, (child) => {
+    if (!isValidElement(child)) {
+      return child;
     }
 
-    if (block.type === 'list') {
-      const ListTag = block.ordered ? 'ol' : 'ul';
+    const childProps = child.props as { children?: ReactNode; type?: string };
 
+    if (child.type === 'input' && childProps.type === 'checkbox') {
       return (
-        <ListTag key={`list-${index}`}>
-          {block.items.map((item, itemIndex) => (
-            <li className={item.checked === undefined ? undefined : 'checklist-item'} key={`${item.text}-${itemIndex}`}>
-              {item.checked === undefined ? null : <input checked={item.checked} readOnly type="checkbox" />}
-              <span>{renderInlineMarkdown(item.text)}</span>
-            </li>
-          ))}
-        </ListTag>
+        <input
+          checked={getMarkdownTaskChecked(markdown, lineNumber)}
+          type="checkbox"
+          onChange={(event) => {
+            onMarkdownChange(toggleMarkdownTaskLine(markdown, lineNumber, event.currentTarget.checked));
+          }}
+        />
       );
     }
 
-    return <p key={`${block.text}-${index}`}>{renderInlineMarkdown(block.text)}</p>;
+    if (childProps.children === undefined) {
+      return child;
+    }
+
+    return cloneElement(child as ReactElement<{ children?: ReactNode }>, {
+      children: replaceTaskCheckbox(childProps.children, markdown, lineNumber, onMarkdownChange),
+    });
   });
 }
 
-function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
-  const blocks: MarkdownBlock[] = [];
+function getMarkdownTaskChecked(markdown: string, lineNumber: number) {
+  const line = markdown.replace(/\r\n/g, '\n').split('\n')[lineNumber - 1];
+  const taskMatch = line?.match(/^\s*[-*+]\s+\[([ xX])]\s+/);
+
+  return taskMatch?.[1].toLocaleLowerCase() === 'x';
+}
+
+function toggleMarkdownTaskLine(markdown: string, lineNumber: number, checked: boolean) {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const lineIndex = lineNumber - 1;
+  const line = lines[lineIndex];
 
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index].trim();
-
-    if (!line) {
-      continue;
-    }
-
-    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
-
-    if (headingMatch) {
-      blocks.push({ type: 'heading', level: headingMatch[1].length, text: headingMatch[2].trim() });
-      continue;
-    }
-
-    const listItem = parseMarkdownListItem(line);
-
-    if (listItem) {
-      const items: MarkdownListItem[] = [listItem.item];
-
-      while (index + 1 < lines.length) {
-        const nextItem = parseMarkdownListItem(lines[index + 1].trim());
-
-        if (!nextItem || nextItem.ordered !== listItem.ordered) {
-          break;
-        }
-
-        items.push(nextItem.item);
-        index += 1;
-      }
-
-      blocks.push({ type: 'list', ordered: listItem.ordered, items });
-      continue;
-    }
-
-    const paragraphLines = [line];
-
-    while (index + 1 < lines.length) {
-      const nextLine = lines[index + 1].trim();
-
-      if (!nextLine || nextLine.match(/^(#{1,6})\s+(.+)$/) || parseMarkdownListItem(nextLine)) {
-        break;
-      }
-
-      paragraphLines.push(nextLine);
-      index += 1;
-    }
-
-    blocks.push({ type: 'paragraph', text: paragraphLines.join(' ') });
+  if (line === undefined) {
+    return markdown;
   }
 
-  return blocks;
-}
+  const taskMatch = line.match(/^(\s*[-*+]\s+\[)([ xX])(]\s+.*)$/);
 
-function parseMarkdownListItem(line: string): { ordered: boolean; item: MarkdownListItem } | null {
-  const unorderedMatch = line.match(/^-\s+(?:\[([ xX])]\s+)?(.+)$/);
-
-  if (unorderedMatch) {
-    const checkedMark = unorderedMatch[1];
-
-    return {
-      ordered: false,
-      item: {
-        checked: checkedMark === undefined ? undefined : checkedMark.toLocaleLowerCase() === 'x',
-        text: unorderedMatch[2].trim(),
-      },
-    };
+  if (!taskMatch) {
+    return markdown;
   }
 
-  const orderedMatch = line.match(/^\d+[.)]\s+(.+)$/);
+  lines[lineIndex] = `${taskMatch[1]}${checked ? 'x' : ' '}${taskMatch[3]}`;
 
-  if (orderedMatch) {
-    return { ordered: true, item: { text: orderedMatch[1].trim() } };
-  }
-
-  return null;
-}
-
-function renderInlineMarkdown(text: string) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter(Boolean);
-
-  return parts.map((part, index): ReactNode => {
-    if (part.startsWith('**') && part.endsWith('**')) {
-      return <strong key={`${part}-${index}`}>{part.slice(2, -2)}</strong>;
-    }
-
-    if (part.startsWith('`') && part.endsWith('`')) {
-      return <code key={`${part}-${index}`}>{part.slice(1, -1)}</code>;
-    }
-
-    return part;
-  });
+  return lines.join('\n');
 }
 
 type TranscriptThreadProps = {
@@ -317,27 +399,35 @@ type TranscriptThreadProps = {
 };
 
 function TranscriptThread({ messages, searchQuery }: TranscriptThreadProps) {
-  const speakers = Array.from(new Set(messages.map((message) => message.speaker)));
+  const speakers = Array.from(new Set(messages.map((message) => message.speaker).filter((speaker) => speaker !== null)));
 
   return (
     <div className="transcript-thread" aria-label="Speaker-aware transcript">
       {messages.map((message, index) => {
-        const speakerIndex = speakers.indexOf(message.speaker) % 6;
-        const speakerInitial = message.speaker.trim().charAt(0).toUpperCase() || '?';
+        const speaker = message.speaker;
+        const hasSpeaker = speaker !== null;
+        const speakerIndex = hasSpeaker ? speakers.indexOf(speaker) % 6 : 0;
+        const speakerInitial = hasSpeaker ? speaker.trim().charAt(0).toUpperCase() || '?' : 'T';
 
         return (
-          <section className={`transcript-message speaker-theme-${speakerIndex}`} key={`${message.timestamp}-${index}`}>
-            <div className="speaker-avatar" aria-hidden="true">
-              {speakerInitial}
+          <section
+            className={`transcript-message ${hasSpeaker ? `speaker-theme-${speakerIndex}` : 'transcript-message-no-speaker'}`}
+            key={`${message.timestamp}-${index}`}
+          >
+            <div className="transcript-time-rail">
+              <time>
+                <HighlightedText query={searchQuery} text={message.timestamp} />
+              </time>
             </div>
             <div className="message-content">
               <div className="message-meta">
-                <span className="speaker-name">
-                  <HighlightedText query={searchQuery} text={message.speaker} />
-                </span>
-                <time className="message-time">
-                  <HighlightedText query={searchQuery} text={message.timestamp} />
-                </time>
+                {hasSpeaker ? (
+                  <span className="speaker-name">
+                    <HighlightedText query={searchQuery} text={speaker} />
+                  </span>
+                ) : (
+                  <span className="speaker-name">Speaker {speakerInitial}</span>
+                )}
               </div>
               <p className="message-text">
                 <HighlightedText query={searchQuery} text={message.text} />
@@ -377,7 +467,7 @@ function HighlightedText({ text, query }: HighlightedTextProps) {
 }
 
 function messageMatchesSearch(message: TranscriptMessage, query: string) {
-  return [message.timestamp, message.speaker, message.text].some((value) => matchesSearch(value, query));
+  return [message.timestamp, message.speaker, message.text].some((value) => value !== null && matchesSearch(value, query));
 }
 
 function matchesSearch(value: string, query: string) {
@@ -390,6 +480,44 @@ function countTranscriptMatches(transcript: string | null, query: string) {
   }
 
   return transcript.match(new RegExp(escapeRegExp(query), 'gi'))?.length ?? 0;
+}
+
+function segmentToMessage(segment: TranscriptSegmentDetail): TranscriptMessage {
+  return {
+    timestamp: formatTimestamp(segment.startSeconds),
+    speaker: segment.speaker,
+    text: segment.text,
+  };
+}
+
+function mergeTranscriptMessages(messages: TranscriptMessage[]) {
+  const merged: TranscriptMessage[] = [];
+
+  for (const message of messages) {
+    const previous = merged[merged.length - 1];
+
+    if (previous && previous.speaker !== null && previous.speaker === message.speaker) {
+      previous.text = `${previous.text} ${message.text}`.trim();
+      continue;
+    }
+
+    merged.push({ ...message });
+  }
+
+  return merged;
+}
+
+function formatTimestamp(seconds: number) {
+  const totalSeconds = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const remainingSeconds = totalSeconds % 60;
+
+  if (hours > 0) {
+    return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${remainingSeconds.toString().padStart(2, '0')}`;
+  }
+
+  return `${minutes.toString().padStart(2, '0')}:${remainingSeconds.toString().padStart(2, '0')}`;
 }
 
 function escapeRegExp(value: string) {

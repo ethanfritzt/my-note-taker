@@ -34,10 +34,10 @@ function RecordingControls({
   return (
     <div className="controls-panel">
       <div>
-        <p className="panel-label">Mic recording</p>
-        <strong>{formatDuration(durationSeconds)}</strong>
+        <p className="panel-label">Recording</p>
+        <strong className={isRecording ? 'recording-timer active' : 'recording-timer'}>{formatDuration(durationSeconds)}</strong>
         <p className="device-hint">
-          Input: {selectedInputDeviceName ?? 'No input selected'}
+          Mic: {selectedInputDeviceName ?? 'System default'} + system audio
         </p>
       </div>
       <div className="control-actions">
@@ -47,15 +47,15 @@ function RecordingControls({
           onClick={onStartRecording}
           type="button"
         >
-          {isRecordingActionPending && !isRecording ? 'Starting...' : 'Record'}
+          {isRecordingActionPending && !isRecording ? 'Starting...' : 'Start Recording'}
         </button>
         <button
-          className="secondary-action"
+          className={isRecording ? 'danger-action' : 'secondary-action'}
           disabled={!isRecording || isRecordingActionPending}
           onClick={onStopRecording}
           type="button"
         >
-          {isRecordingActionPending && isRecording ? 'Finalizing...' : 'Stop'}
+          {isRecordingActionPending && isRecording ? 'Finalizing...' : 'Stop Recording'}
         </button>
         <button
           className="secondary-action"

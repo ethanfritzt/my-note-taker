@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-const SILENCE_PEAK_THRESHOLD: i16 = 64;
+pub(super) const SILENCE_PEAK_THRESHOLD: i16 = 64;
 
 #[derive(Default)]
 pub(super) struct CaptureStats {

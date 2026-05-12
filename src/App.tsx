@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { WHISPERX_SETUP_PROGRESS_EVENT } from './events';
 import type { ExportAction } from './exportTypes';
 import { formatMeetingMarkdown } from './formatters';
+import DashboardView from './DashboardView';
+import HistoryView from './HistoryView';
 import MeetingContentGrid from './MeetingContentGrid';
 import MeetingHeader from './MeetingHeader';
 import MeetingSidebar from './MeetingSidebar';
@@ -10,6 +14,7 @@ import SettingsView from './SettingsView';
 import { useTranscriptionEvents } from './useTranscriptionEvents';
 import {
   createMeeting as createMeetingCommand,
+  checkWhisperXStatus,
   deleteMeeting,
   generateNotes as generateNotesCommand,
   getMeeting,
@@ -18,6 +23,7 @@ import {
   saveAudioFile,
   saveNotesMarkdown,
   saveTranscriptText,
+  setupWhisperX,
   startRecording as startRecordingCommand,
   stopRecording as stopRecordingCommand,
   transcribeMeeting as transcribeMeetingCommand,
@@ -27,8 +33,49 @@ import {
   type MeetingDetail,
   type MeetingSummary,
   type TranscriptionModel,
+  type WhisperXDevice,
+  type WhisperXSetupProgressEvent,
+  type WhisperXStatus,
 } from './tauriApi';
 import type { ActiveView } from './viewTypes';
+
+const SETTINGS_STORAGE_KEYS = {
+  inputDeviceName: 'my-note-taker.inputDeviceName',
+  transcriptionModel: 'my-note-taker.transcriptionModel',
+  transcriptionPrompt: 'my-note-taker.transcriptionPrompt',
+  whisperXDevice: 'my-note-taker.whisperXDevice',
+};
+
+const TRANSCRIPTION_MODELS: TranscriptionModel[] = [
+  'whisperx',
+  'gpt-4o-transcribe',
+  'gpt-4o-transcribe-diarize',
+  'whisper-1',
+];
+
+function loadStringSetting(key: string) {
+  try {
+    return window.localStorage.getItem(key) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function loadTranscriptionModelSetting(): TranscriptionModel {
+  const storedModel = loadStringSetting(SETTINGS_STORAGE_KEYS.transcriptionModel);
+
+  if (TRANSCRIPTION_MODELS.includes(storedModel as TranscriptionModel)) {
+    return storedModel as TranscriptionModel;
+  }
+
+  return 'gpt-4o-transcribe';
+}
+
+function loadWhisperXDeviceSetting(): WhisperXDevice {
+  const storedDevice = loadStringSetting(SETTINGS_STORAGE_KEYS.whisperXDevice);
+
+  return storedDevice === 'cuda' ? 'cuda' : 'cpu';
+}
 
 function App() {
   const [meetings, setMeetings] = useState<MeetingSummary[]>([]);
@@ -46,16 +93,27 @@ function App() {
   const [isDeleteMeetingOpen, setIsDeleteMeetingOpen] = useState(false);
   const [isRecordingActionPending, setIsRecordingActionPending] = useState(false);
   const [isDeletingMeeting, setIsDeletingMeeting] = useState(false);
-  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [transcribingMeetingIds, setTranscribingMeetingIds] = useState<string[]>([]);
   const [isGeneratingNotes, setIsGeneratingNotes] = useState(false);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [pendingExportAction, setPendingExportAction] = useState<ExportAction | null>(null);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
   const [inputDevices, setInputDevices] = useState<InputDeviceInfo[]>([]);
-  const [selectedInputDeviceName, setSelectedInputDeviceName] = useState('');
+  const [whisperXStatus, setWhisperXStatus] = useState<WhisperXStatus | null>(null);
+  const [whisperXSetupProgress, setWhisperXSetupProgress] = useState<WhisperXSetupProgressEvent | null>(null);
+  const [whisperXSetupLogs, setWhisperXSetupLogs] = useState<string[]>([]);
+  const [isSettingUpWhisperX, setIsSettingUpWhisperX] = useState(false);
+  const [selectedInputDeviceName, setSelectedInputDeviceName] = useState(() =>
+    loadStringSetting(SETTINGS_STORAGE_KEYS.inputDeviceName),
+  );
   const [selectedTranscriptionModel, setSelectedTranscriptionModel] =
-    useState<TranscriptionModel>('gpt-4o-transcribe');
-  const [activeView, setActiveView] = useState<ActiveView>('meetings');
+    useState<TranscriptionModel>(loadTranscriptionModelSetting);
+  const [selectedWhisperXDevice, setSelectedWhisperXDevice] =
+    useState<WhisperXDevice>(loadWhisperXDeviceSetting);
+  const [transcriptionPrompt, setTranscriptionPrompt] = useState(() =>
+    loadStringSetting(SETTINGS_STORAGE_KEYS.transcriptionPrompt),
+  );
+  const [activeView, setActiveView] = useState<ActiveView>('dashboard');
   const [error, setError] = useState<string | null>(null);
   const selectedMeetingIdRef = useRef<string | null>(null);
   const isNotesDirtyRef = useRef(false);
@@ -63,6 +121,34 @@ function App() {
   useEffect(() => {
     void loadMeetings();
     void loadInputDevices();
+    void loadWhisperXStatus();
+  }, []);
+
+  useEffect(() => {
+    let isMounted = true;
+    let unlisten: (() => void) | null = null;
+
+    void listen<WhisperXSetupProgressEvent>(WHISPERX_SETUP_PROGRESS_EVENT, (event) => {
+      const progress = event.payload;
+      setWhisperXSetupProgress(progress);
+      setWhisperXSetupLogs((logs) => [...logs, progress.message].slice(-12));
+
+      if (progress.done) {
+        setIsSettingUpWhisperX(false);
+        void loadWhisperXStatus();
+      }
+    }).then((cleanup) => {
+      if (isMounted) {
+        unlisten = cleanup;
+      } else {
+        cleanup();
+      }
+    }).catch((err) => setError(String(err)));
+
+    return () => {
+      isMounted = false;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -73,6 +159,38 @@ function App() {
     isNotesDirtyRef.current = isNotesDirty;
   }, [isNotesDirty]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEYS.inputDeviceName, selectedInputDeviceName);
+    } catch {
+      // Settings persistence is best-effort; transcription should still work without it.
+    }
+  }, [selectedInputDeviceName]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEYS.transcriptionModel, selectedTranscriptionModel);
+    } catch {
+      // Settings persistence is best-effort; transcription should still work without it.
+    }
+  }, [selectedTranscriptionModel]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEYS.transcriptionPrompt, transcriptionPrompt);
+    } catch {
+      // Settings persistence is best-effort; transcription should still work without it.
+    }
+  }, [transcriptionPrompt]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEYS.whisperXDevice, selectedWhisperXDevice);
+    } catch {
+      // Settings persistence is best-effort; transcription should still work without it.
+    }
+  }, [selectedWhisperXDevice]);
+
   useTranscriptionEvents({
     selectedMeetingIdRef,
     loadMeeting: (meetingId, options) => {
@@ -82,8 +200,18 @@ function App() {
       void loadMeetings(nextSelectedId);
     },
     setError,
-    setIsTranscribing,
+    setTranscribingMeetingIds,
   });
+
+  function markTranscriptionStarted(meetingId: string) {
+    setTranscribingMeetingIds((meetingIds) =>
+      meetingIds.includes(meetingId) ? meetingIds : [...meetingIds, meetingId],
+    );
+  }
+
+  function markTranscriptionFinished(meetingId: string) {
+    setTranscribingMeetingIds((meetingIds) => meetingIds.filter((id) => id !== meetingId));
+  }
 
   async function loadInputDevices() {
     try {
@@ -101,6 +229,44 @@ function App() {
     }
   }
 
+  async function loadWhisperXStatus() {
+    try {
+      setWhisperXStatus(await checkWhisperXStatus());
+    } catch (err) {
+      setWhisperXStatus(null);
+      setError(String(err));
+    }
+  }
+
+  async function installWhisperX() {
+    try {
+      setIsSettingUpWhisperX(true);
+      setError(null);
+      setWhisperXSetupProgress({
+        phase: 'starting',
+        message: 'Starting WhisperX setup',
+        done: false,
+        success: false,
+        error: null,
+      });
+      setWhisperXSetupLogs(['Starting WhisperX setup']);
+      setWhisperXStatus(await setupWhisperX());
+    } catch (err) {
+      const message = String(err);
+      setError(String(err));
+      setWhisperXSetupProgress({
+        phase: 'failed',
+        message,
+        done: true,
+        success: false,
+        error: message,
+      });
+      setWhisperXSetupLogs((logs) => [...logs, message].slice(-12));
+    } finally {
+      setIsSettingUpWhisperX(false);
+    }
+  }
+
   async function loadMeetings(nextSelectedId?: string, keepCurrentSelection = true) {
     try {
       setError(null);
@@ -111,7 +277,10 @@ function App() {
       const meetingId = nextSelectedId ?? (keepCurrentSelection ? currentSelectedId ?? undefined : undefined) ?? loadedMeetings[0]?.id;
 
       if (meetingId) {
-        await loadMeeting(meetingId, { preserveDirtyNotes: meetingId === currentSelectedId });
+        await loadMeeting(meetingId, {
+          activateView: nextSelectedId !== undefined,
+          preserveDirtyNotes: meetingId === currentSelectedId,
+        });
       } else {
         clearSelectedMeeting();
       }
@@ -130,7 +299,7 @@ function App() {
     setIsEditingTitle(false);
   }
 
-  async function loadMeeting(meetingId: string, options: { preserveDirtyNotes?: boolean } = {}) {
+  async function loadMeeting(meetingId: string, options: { activateView?: boolean; preserveDirtyNotes?: boolean } = {}) {
     const previousMeetingId = selectedMeetingIdRef.current;
 
     if (previousMeetingId && previousMeetingId !== meetingId && isNotesDirtyRef.current) {
@@ -147,7 +316,9 @@ function App() {
       setError(null);
       setExportMessage(null);
       setIsExportMenuOpen(false);
-      setActiveView('meetings');
+      if (options.activateView !== false) {
+        setActiveView('meeting');
+      }
       const meeting = await getMeeting(meetingId);
       if (selectedMeetingIdRef.current !== meetingId) {
         return;
@@ -190,13 +361,9 @@ function App() {
     }
   }
 
-  async function createMeeting(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-
-    const title = newMeetingTitle.trim();
-
+  async function createMeetingFromTitle(title: string) {
     if (!title) {
-      return;
+      return false;
     }
 
     try {
@@ -204,11 +371,23 @@ function App() {
       setError(null);
       const meeting = await createMeetingCommand(title);
       await loadMeetings(meeting.id);
-      setIsCreateMeetingOpen(false);
+      return true;
     } catch (err) {
       setError(String(err));
+      return false;
     } finally {
       setIsCreatingMeeting(false);
+    }
+  }
+
+  async function createMeeting(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    const title = newMeetingTitle.trim();
+    const wasCreated = await createMeetingFromTitle(title);
+
+    if (wasCreated) {
+      setIsCreateMeetingOpen(false);
     }
   }
 
@@ -329,10 +508,11 @@ function App() {
 
     try {
       setIsRecordingActionPending(true);
-      setIsTranscribing(true);
       setError(null);
       const meetingId = selectedMeeting.id;
-      const meeting = await stopRecordingCommand(meetingId, selectedTranscriptionModel);
+      markTranscriptionStarted(meetingId);
+      const prompt = transcriptionPrompt.trim() || null;
+      const meeting = await stopRecordingCommand(meetingId, selectedTranscriptionModel, prompt, selectedWhisperXDevice);
       if (selectedMeetingIdRef.current !== meetingId) {
         return;
       }
@@ -340,7 +520,7 @@ function App() {
       await loadMeetings(meeting.id);
     } catch (err) {
       setError(String(err));
-      setIsTranscribing(false);
+      markTranscriptionFinished(selectedMeeting.id);
     } finally {
       setIsRecordingActionPending(false);
     }
@@ -352,10 +532,11 @@ function App() {
     }
 
     try {
-      setIsTranscribing(true);
       setError(null);
       const meetingId = selectedMeeting.id;
-      const meeting = await transcribeMeetingCommand(meetingId, selectedTranscriptionModel);
+      markTranscriptionStarted(meetingId);
+      const prompt = transcriptionPrompt.trim() || null;
+      const meeting = await transcribeMeetingCommand(meetingId, selectedTranscriptionModel, prompt, selectedWhisperXDevice);
       if (selectedMeetingIdRef.current !== meetingId) {
         return;
       }
@@ -364,7 +545,7 @@ function App() {
     } catch (err) {
       setError(String(err));
     } finally {
-      setIsTranscribing(false);
+      markTranscriptionFinished(selectedMeeting.id);
     }
   }
 
@@ -469,8 +650,11 @@ function App() {
   }
 
   const isRecording = selectedMeeting?.status === 'recording';
+  const isSelectedMeetingTranscribing = selectedMeeting
+    ? transcribingMeetingIds.includes(selectedMeeting.id)
+    : false;
   const canTranscribe = Boolean(selectedMeeting?.audioPath) && !isRecording;
-  const canGenerateNotes = Boolean(selectedMeeting?.transcript) && !isGeneratingNotes && !isTranscribing;
+  const canGenerateNotes = Boolean(selectedMeeting?.transcript) && !isGeneratingNotes && !isSelectedMeetingTranscribing;
   const hasNotes = Boolean(notesDraft.trim());
   const selectedInputDevice = inputDevices.find((device) => device.name === selectedInputDeviceName);
   const selectedInputConfig = selectedInputDevice?.defaultConfig;
@@ -480,39 +664,62 @@ function App() {
     <main className="app-shell">
       <MeetingSidebar
         activeView={activeView}
-        isLoading={isLoading}
-        meetings={meetings}
         onCreateMeeting={openCreateMeetingDialog}
-        onSelectMeeting={loadMeeting}
+        onSelectDashboard={() => setActiveView('dashboard')}
+        onSelectHistory={() => setActiveView('history')}
         onSelectSettings={() => setActiveView('settings')}
-        selectedMeetingId={selectedMeeting?.id ?? null}
       />
 
       <section className="meeting-detail" aria-label="Selected meeting">
         {error ? <div className="error-banner" role="alert">{error}</div> : null}
 
-        {activeView === 'settings' ? (
+        {activeView === 'dashboard' ? (
+          <DashboardView
+            inputDevices={inputDevices}
+            isCreatingMeeting={isCreatingMeeting}
+            onCreateMeeting={createMeetingFromTitle}
+            onSelectInputDevice={setSelectedInputDeviceName}
+            selectedInputDeviceName={selectedInputDeviceName}
+          />
+        ) : activeView === 'history' ? (
+          <HistoryView
+            isLoading={isLoading}
+            meetings={meetings}
+            onCreateMeeting={openCreateMeetingDialog}
+            onOpenMeeting={loadMeeting}
+          />
+        ) : activeView === 'settings' ? (
           <SettingsView
             inputDevices={inputDevices}
             isRecording={isRecording}
             isRecordingActionPending={isRecordingActionPending}
+            isSettingUpWhisperX={isSettingUpWhisperX}
             onRefreshInputDevices={loadInputDevices}
+            onRefreshWhisperXStatus={loadWhisperXStatus}
             onSelectInputDevice={setSelectedInputDeviceName}
             onSelectTranscriptionModel={setSelectedTranscriptionModel}
+            onSelectWhisperXDevice={setSelectedWhisperXDevice}
+            onSetupWhisperX={installWhisperX}
+            onTranscriptionPromptChange={setTranscriptionPrompt}
             selectedInputDeviceName={selectedInputDeviceName}
             selectedTranscriptionModel={selectedTranscriptionModel}
+            selectedWhisperXDevice={selectedWhisperXDevice}
+            transcriptionPrompt={transcriptionPrompt}
+            whisperXSetupLogs={whisperXSetupLogs}
+            whisperXSetupProgress={whisperXSetupProgress}
+            whisperXStatus={whisperXStatus}
           />
         ) : !selectedMeeting ? (
           <div className="empty-state">
-            <p className="eyebrow">Meeting history</p>
-            <h2>Create your first meeting</h2>
-            <p>Meetings and notes are stored locally in SQLite on this machine.</p>
-            <button className="primary-action" onClick={openCreateMeetingDialog} type="button">
-              New Meeting
+            <p className="eyebrow">Meeting</p>
+            <h2>No meeting selected</h2>
+            <p>Open a saved session from History or start a new one from Dashboard.</p>
+            <button className="primary-action" onClick={() => setActiveView('dashboard')} type="button">
+              Go to Dashboard
             </button>
           </div>
         ) : (
-          <>
+          <div className="meeting-session">
             <MeetingHeader
               hasNotes={hasNotes}
               isDeletingMeeting={isDeletingMeeting}
@@ -543,7 +750,7 @@ function App() {
               isGeneratingNotes={isGeneratingNotes}
               isRecording={isRecording}
               isRecordingActionPending={isRecordingActionPending}
-              isTranscribing={isTranscribing}
+              isTranscribing={isSelectedMeetingTranscribing}
               onGenerateNotes={generateNotes}
               onStartRecording={startRecording}
               onStopRecording={stopRecording}
@@ -556,7 +763,7 @@ function App() {
               isGeneratingNotes={isGeneratingNotes}
               isRecording={isRecording}
               isSavingNotes={isSavingNotes}
-              isTranscribing={isTranscribing}
+              isTranscribing={isSelectedMeetingTranscribing}
               notesDraft={notesDraft}
               onNotesChange={(notes) => {
                 setNotesDraft(notes);
@@ -564,8 +771,9 @@ function App() {
               }}
               onSaveNotes={saveNotes}
               transcript={selectedMeeting.transcript}
+              transcriptSegments={selectedMeeting.transcriptSegments}
             />
-          </>
+          </div>
         )}
       </section>
 
